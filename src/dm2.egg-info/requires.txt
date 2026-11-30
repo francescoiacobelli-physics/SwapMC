@@ -1,0 +1,8 @@
+torch>=2.0
+numpy
+scipy
+pandas
+scikit-learn
+matplotlib
+ase
+e3nn==0.4.4

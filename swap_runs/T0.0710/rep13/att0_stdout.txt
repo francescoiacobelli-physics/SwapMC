@@ -1,0 +1,4 @@
+# N=3000 L=14.422496 T=0.0710 p_swap=0.20 d_swap=0.20 cells/lato=7
+# E/N iniziale = 0.34166923
+# fine equilibrazione: delta=0.07222 E/N=0.34168616
+# E/N finale (tracciata) = 0.33644954 | ricalcolata = 0.33644954

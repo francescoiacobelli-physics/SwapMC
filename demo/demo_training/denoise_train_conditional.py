@@ -9,6 +9,7 @@ import torch
 import matplotlib.pyplot as plt
 import ase.io
 import warnings
+import math
 from ase.neighborlist import primitive_neighbor_list
 from torch_geometric.data import Data, Dataset
 from sklearn.preprocessing import LabelEncoder
@@ -25,6 +26,40 @@ import time
 warnings.filterwarnings('ignore', category=UserWarning, message='TypedStorage is deprecated')
 warnings.filterwarnings("ignore", category=UserWarning, module='torch.jit._check')
 
+import torch
+from torch_geometric.transforms import BaseTransform
+
+
+class RelativeDownselectEdges(BaseTransform):
+    """Given a particle data with a set of edges/bonds, downselect the edges
+    shorter than rc_rel * sigma_ij
+    Requires data.diam of shape [N].
+    """
+    def __init__(self, rc_rel, eps, cell=None):
+        super().__init__()
+        self.rc_rel = rc_rel
+        self.eps = eps
+        self.cell = cell
+
+    def __call__(self, data):
+        edge_index, edge_attr = data.edge_index, data.edge_attr
+        i, j = edge_index
+
+        # edge_attr expected: [dx, dy, dz, ...]
+        r = edge_attr[:, :3].norm(dim=1)
+        sigma_ij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*np.abs(data.diam[i] - data.diam[j]))
+        mask = r <= self.rc_rel * sigma_ij
+
+        data.edge_index = edge_index[:, mask]
+        data.edge_attr  = edge_attr[mask]
+        return data
+
+    def forward(self, data):     # ⭐ REQUIRED FOR PyG
+        return self.__call__(data)
+
+    def __repr__(self):
+        return f'{self.__class__.__name__}(rc_rel={self.rc_rel})'
+
 def ase_graph(data, cutoff):
     """Convert atomic structure to graph representation."""
     i, j, D = primitive_neighbor_list('ijD', cutoff=cutoff, pbc=data.pbc, 
@@ -34,49 +69,116 @@ def ase_graph(data, cutoff):
     data.edge_attr = torch.tensor(D, dtype=torch.float)
     return data
 
-class PeriodicStructureDataset(Dataset):
-    """Dataset class for periodic atomic structures with cooling rate info."""
-    
-    def __init__(self, atoms_list, cooling_rates, large_cutoff, duplicate=128):
+def read_xyz_config(path, T, has_label=False, diam_is_radius=False, rho=1.0, frame=0):
+    """Legge un frame xyz e restituisce un dict per PeriodicGlassDataset."""
+    with open(path) as f:
+        lines = f.read().splitlines()
+
+    N = int(lines[0].split()[0])
+    start = frame * (N + 2)               # frame successivi: N + 2 righe ciascuno
+    comment = lines[start + 1]
+    rows = lines[start + 2 : start + 2 + N]
+
+    data = np.array([[float(x) for x in row.split()[1:]] if has_label
+                     else [float(x) for x in row.split()] for row in rows])
+    pos = data[:, :3]
+    sigma = data[:, -1] * (2.0 if diam_is_radius else 1.0)
+ 
+    L = (N / rho) ** (1.0 / 3.0)
+    pos = pos % L                         # riporta le particelle dentro la scatola
+    return {'pos': pos, 'L': L, 'sigma': sigma, 'T': T}
+
+
+def build_configs(files_and_T, **kwargs):
+    """files_and_T: lista di (path, T), oppure dict {path: T}."""
+    items = files_and_T.items() if isinstance(files_and_T, dict) else files_and_T
+    configs = [read_xyz_config(path, T, **kwargs) for path, T in items]
+
+    all_sigma = np.concatenate([c['sigma'] for c in configs])
+    print(f'{len(configs)} configurazioni, N = {[len(c["sigma"]) for c in configs][:3]}...')
+    print(f'sigma in [{all_sigma.min():.3f}, {all_sigma.max():.3f}], '
+          f'media {all_sigma.mean():.3f}')
+    return configs
+
+class PeriodicGlassDataset(Dataset):
+    """configs: lista di dict {'pos': [N,3], 'L': float, 'sigma': [N], 'T': float}"""
+
+    def __init__(self, configs, large_cutoff, duplicate=128):
         super().__init__(None, transform=None, pre_transform=None)
-        
         self.dataset = []
-        for i, atoms in enumerate(atoms_list):
-            x = LabelEncoder().fit_transform(atoms.numbers)
-            # Log transform the cooling rate 
-            log_cooling_rate = np.log10(cooling_rates[i])
-            
+        for c in configs:
+            N = len(c['sigma'])
+            atoms = ase.Atoms(numbers=np.ones(N, dtype=int), positions=c['pos'],
+                              cell=[c['L']] * 3, pbc=True)
             data = Data(
-                x       = torch.tensor(x).long(),
-                pos     = torch.tensor(atoms.positions).float(),
-                cell    = atoms.cell,
-                pbc     = atoms.pbc,
-                numbers = atoms.numbers,
-                cooling_rate = torch.tensor([log_cooling_rate]).float(),  # Add cooling rate as a graph attribute
+                diam        = torch.tensor(c['sigma']).float(),
+                pos          = torch.tensor(atoms.positions).float(),
+                cell         = atoms.cell,
+                pbc          = atoms.pbc,
+                numbers      = atoms.numbers,   # fittizio, serve solo a ase_graph
+                cooling_rate = torch.tensor([np.log10(c['T'])]).float(),
             )
-            data = ase_graph(data, large_cutoff)
-            self.dataset.append(data)
+            self.dataset.append(ase_graph(data, large_cutoff))
         self.dataset = [d.clone() for d in self.dataset for _ in range(duplicate)]
 
     def len(self):
         return len(self.dataset)
-    
+
     def get(self, idx):
         return self.dataset[idx]
-    
-class InitialEmbedding(nn.Module):
-    """Initial embedding layer for the neural network."""
-    
-    def __init__(self, num_species, cutoff):
+
+class GaussianBasis(nn.Module):
+    """Soft one-hot: x [..] -> [.., n_basis]"""
+    def __init__(self, x_min: float, x_max: float, n_basis: int = 16):
         super().__init__()
-        self.embed_node_x = nn.Embedding(num_species, 8)
-        self.embed_node_z = nn.Embedding(num_species, 8)
-        self.embed_edge = partial(bessel, start=0.0, end=cutoff, num_basis=16)
-    
+        centers = torch.linspace(x_min, x_max, n_basis)
+        self.register_buffer("centers", centers)
+        self.width = float(centers[1] - centers[0])
+
+    def forward(self, x):
+        d = (x.unsqueeze(-1) - self.centers) / self.width
+        return torch.exp(-0.5 * d**2)
+
+
+class SigmaNodeEmbedding(nn.Module):
+    """
+    Sostituisce l'embedding one-hot della specie.
+    sigma: [N] -> feature scalari [N, out_dim], da trattare come irreps `out_dim x 0e`.
+    """
+    def __init__(self, sigma_min, sigma_max, n_basis=16, hidden=64, out_dim=64,
+                 use_log=True):
+        super().__init__()
+        self.use_log = use_log
+        lo, hi = (math.log(sigma_min), math.log(sigma_max)) if use_log \
+                 else (sigma_min, sigma_max)
+        self.basis = GaussianBasis(lo, hi, n_basis) 
+        self.mlp = nn.Sequential(
+            nn.Linear(n_basis, hidden), nn.SiLU(),
+            nn.Linear(hidden, out_dim),
+        )
+
+    def forward(self, sigma):
+        x = torch.log(sigma) if self.use_log else sigma
+        return self.mlp(self.basis(x))
+
+class InitialEmbedding(nn.Module):
+    def __init__(self, sigma_min, sigma_max, eps, rc_rel):
+        super().__init__()
+        self.rc_rel, self.sigma_max , self.eps = rc_rel, sigma_max, eps
+        self.embed_node_x = SigmaNodeEmbedding(sigma_min, sigma_max, n_basis=16, hidden=32, out_dim=8)
+        self.embed_node_z = SigmaNodeEmbedding(sigma_min, sigma_max, n_basis=16, hidden=32, out_dim=8)
+
     def forward(self, data):
-        data.h_node_x = self.embed_node_x(data.x)
-        data.h_node_z = self.embed_node_z(data.x)
-        data.h_edge = self.embed_edge(data.edge_attr.norm(dim=-1))
+        data.h_node_x = self.embed_node_x(data.diam)
+        data.h_node_z = self.embed_node_z(data.diam)
+
+        i, j = data.edge_index
+        r = data.edge_attr.norm(dim=-1)
+        sij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*np.abs(data.diam[i] - data.diam[j]))
+        data.h_edge = torch.cat([
+            bessel(r,       start=0.0, end=self.rc_rel * self.sigma_max, num_basis=8),
+            bessel(r / sij, start=0.0, end=self.rc_rel,                  num_basis=8),
+        ], dim=-1)
         return data
 
 def loss_fn(model, data):
@@ -131,66 +233,38 @@ def set_gpu(gpu_id):
 # Main function
 def main():
     # === Main configuration parameter ===
-    NUM_SPECIES = 2         # important to check with your system or will casue error.
     gpu_id = 0              # adjustable based on your device.
     PIN_MEMORY  = True      # related to optimization for training, revert to False if you see any issues.
     NUM_WORKERS = 0         # related to optimization for training, revert to 1 if you see any issues.
     BATCH_SIZE  = 4         # adjust so that each minibatch fits in the (GPU) memory.
     ACCUM = 4               # adjust gradient accumulation to fit in GPU memory (recommend 4).
-    LARGE_CUTOFF = 10       # recommend.
-    CUTOFF      = 5         # recommend. May not the best value for every system and can affect model performace.
-    LEARN_RATE  = 2e-4      # adjustable.
+    LARGE_CUTOFF = 6        # bigger than RC_REL * sigma_max, to ensure all neighbors are included before downselection.
+    RC_REL      = 2.5       # relative cutoff for downselecting edges, adjustable as a hyperparameter.
+    LEARN_RATE  = 2e-4      # adjustable as a hyperparameter.
     NUM_UPDATES = 30000     # need to see convergence in loss plot (more or less).
+    NUM_NEIGHBORS = 110     # average number of neighbors per particle within the cutoff, better to measure it from data. 
     train_ratio = 0.9       # adjustable.
-    sigma_max_value = 0.75  # adjust added noise in noisying process (recommend 0.75).
-    path_save_loss_fig = './loss_figure.png'          # adjustable
-    path_save_model = './my_gen-a-sio2-cond-v1.pt'    # adjustable
+    sigma_max_value = 0.5   # rattling noise level, adjustable as a hyperparameter.
+    path_save_loss_fig = './loss_figure.png'        
+    path_save_model = '../model/cond-0.3K-0.062K-v1.pt'  
 
     # ==== Load data ====
-    in_0 = ase.io.read('./simu_data/sio2_3000_glass_100k_sample0.dat',format='lammps-data')
-    in_1 = ase.io.read('./simu_data/sio2_3000_glass_100k_sample1.dat',format='lammps-data')
-    in_2 = ase.io.read('./simu_data/sio2_3000_glass_100k_sample2.dat',format='lammps-data')
-    in_3 = ase.io.read('./simu_data/sio2_3000_glass_100k_sample3.dat',format='lammps-data')
-    in_4 = ase.io.read('./simu_data/sio2_3000_glass_100k_sample4.dat',format='lammps-data')
-    in_5 = ase.io.read('./simu_data/sio2_3000_glass_100k_sample5.dat',format='lammps-data')
-    in_6 = ase.io.read('./simu_data/sio2_3000_glass_10k_sample0.dat',format='lammps-data')
-    in_7 = ase.io.read('./simu_data/sio2_3000_glass_10k_sample1.dat',format='lammps-data')
-    in_8 = ase.io.read('./simu_data/sio2_3000_glass_10k_sample2.dat',format='lammps-data')
-    in_9 = ase.io.read('./simu_data/sio2_3000_glass_10k_sample3.dat',format='lammps-data')
-    in_10 = ase.io.read('./simu_data/sio2_3000_glass_10k_sample4.dat',format='lammps-data')
-    in_11 = ase.io.read('./simu_data/sio2_3000_glass_10k_sample5.dat',format='lammps-data')
-    in_12 = ase.io.read('./simu_data/sio2_3000_glass_1k_sample0.dat',format='lammps-data')
-    in_13 = ase.io.read('./simu_data/sio2_3000_glass_1k_sample1.dat',format='lammps-data')
-    in_14 = ase.io.read('./simu_data/sio2_3000_glass_1k_sample2.dat',format='lammps-data')
-    in_15 = ase.io.read('./simu_data/sio2_3000_glass_1k_sample3.dat',format='lammps-data')
-    in_16 = ase.io.read('./simu_data/sio2_3000_glass_1k_sample4.dat',format='lammps-data')
-    in_17 = ase.io.read('./simu_data/sio2_3000_glass_1k_sample5.dat',format='lammps-data')
-    in_18 = ase.io.read('./simu_data/sio2_3000_glass_0_1k_sample0.dat',format='lammps-data')
-    in_19 = ase.io.read('./simu_data/sio2_3000_glass_0_1k_sample1.dat',format='lammps-data')
-    in_20 = ase.io.read('./simu_data/sio2_3000_glass_0_1k_sample2.dat',format='lammps-data')
-    in_21 = ase.io.read('./simu_data/sio2_3000_glass_0_1k_sample3.dat',format='lammps-data')
-    in_22 = ase.io.read('./simu_data/sio2_3000_glass_0_1k_sample4.dat',format='lammps-data')
-    in_23 = ase.io.read('./simu_data/sio2_3000_glass_0_1k_sample5.dat',format='lammps-data')
-    # Create a list of all structures
-    ideal_atoms_list = [
-        in_0, in_1, in_2, in_3, in_4, in_5,      
-        in_6, in_7, in_8, in_9, in_10, in_11,     
-        in_12, in_13, in_14, in_15, in_16, in_17, 
-        in_8, in_19, in_20, in_21, in_22, in_23 
-    ]
-
-    # Create a corresponding list of conditions (i.e, cooling rate)
-    cooling_rates = [
-        100.0, 100.0, 100.0, 100.0, 100.0, 100.0,  # 6 samples at 100K/ps
-        10.0, 10.0, 10.0, 10.0, 10.0, 10.0,       # 6 samples at 10K/ps
-        1.0, 1.0, 1.0, 1.0, 1.0, 1.0,             # 6 samples at 1K/ps
-        0.1, 0.1, 0.1, 0.1, 0.1, 0.1              # 6 samples at 0.1K/ps
+    files_and_T = [
+        (f'../../swap_runs/T{T}/rep{k}/final.xyz', T)
+        for T in [0.3, 0.25, 0.175, 0.15, 0.125, 0.1, 0.092, 0.083, 0.075, 0.073, 0.071, 0.068, 0.066, 0.064, 0.062]          # le tue temperature
+        for k in range(22)
     ]
     # ====================
 
-    # Initialize model with GaussianBasisEmbedding for cooling rate
+    # Prepare dataset
+    configs = build_configs(files_and_T)
+    dataset = PeriodicGlassDataset(configs, large_cutoff=LARGE_CUTOFF)
+
+    sigma_min = min(c['sigma'].min() for c in configs)
+    sigma_max = max(c['sigma'].max() for c in configs)
+
     model = NequIP_CoolingRateEmbed(
-        init_embed     = InitialEmbedding(num_species=NUM_SPECIES, cutoff=CUTOFF),
+        init_embed     = InitialEmbedding(sigma_min=sigma_min, sigma_max=sigma_max, eps=0.1, rc_rel=RC_REL),
         irreps_node_x  = '8x0e',
         irreps_node_z  = '8x0e',
         irreps_hidden  = '64x0e + 32x1e',
@@ -198,19 +272,14 @@ def main():
         irreps_out     = '1x1e',
         num_convs      = 3,
         radial_neurons = [16, 64],
-        num_neighbors  = 12,
+        num_neighbors  = NUM_NEIGHBORS
     )
     
     # Setup transformations
     rattle_particles = RattleParticles(sigma_max=sigma_max_value)
-    downselect_edges = DownselectEdges(cutoff=CUTOFF)
+    downselect_edges = RelativeDownselectEdges(rc_rel=RC_REL)
     
-    # Prepare dataset
-    dataset = PeriodicStructureDataset(
-        atoms_list=ideal_atoms_list, 
-        cooling_rates=cooling_rates, 
-        large_cutoff=LARGE_CUTOFF
-    )
+    
 
     # train valid split
     num_train = int(train_ratio * len(dataset))

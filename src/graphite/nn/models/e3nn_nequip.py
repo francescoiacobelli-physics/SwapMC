@@ -63,6 +63,8 @@ class GaussianBasisEmbedding(nn.Module):
             self.register_buffer('means', means)
             
         # Initialize sigmas with reasonable defaults
+        if min_sigma is None:
+            sigmas = torch.ones_like(means) * (float(means[1] - means[0])) # default to spacing between means, adjustable
         sigmas = torch.ones_like(means) * max(min_sigma, 1.0 / (num_basis - 1))
         if learn_sigmas:
             self.sigmas = nn.Parameter(sigmas)
@@ -425,9 +427,9 @@ class NequIP_CoolingRateEmbed(nn.Module):
         self.y_embed = GaussianBasisEmbedding(
                             embedding_dim=size_embed,
                             num_basis=9, 
-                            min_value=-4, 
-                            max_value=4,
-                            min_sigma=0.6  # Changed from default 0.1
+                            min_value=-2.5, # T = 10^(-2.5) = 0.00316  
+                            max_value=-0.3, # T = 10^(-0.3) = 0.501, so range is [0.00316, 0.501]
+                            min_sigma=None 
                         )
 
         #===new===

@@ -245,14 +245,14 @@ def main():
     LARGE_CUTOFF = 2        # bigger than RC_REL * sigma_max, to ensure all neighbors are included before downselection.
     RC_REL      = 2.5       # relative cutoff for downselecting edges, adjustable as a hyperparameter.
     LEARN_RATE  = 2e-4      # adjustable as a hyperparameter.
-    NUM_UPDATES = 30000     # need to see convergence in loss plot (more or less).
+    NUM_UPDATES = 100000     # need to see convergence in loss plot (more or less).
     NUM_NEIGHBORS = 110     # average number of neighbors per particle within the cutoff, better to measure it from data.
     NUM_COPIES = 36        # duplicate each configuration to increase dataset size, adjustable.
     EPS_NONADD = 0.2        # non-additivity parameter for downselecting edges
     train_ratio = 0.9       # adjustable.
     sigma_max_value = 0.5   # rattling noise level, adjustable as a hyperparameter.
     path_save_loss_fig = './loss_figure.png'        
-    path_save_model = '../model/cond_0.3K-0.062K_v1.pt'  
+    path_save_model = '../model/cond_0.3K-0.062K_v2.pt'  
 
     # ==== Load data ====
     files_and_T = [

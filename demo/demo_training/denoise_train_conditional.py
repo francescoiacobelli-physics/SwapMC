@@ -47,7 +47,7 @@ class RelativeDownselectEdges(BaseTransform):
 
         # edge_attr expected: [dx, dy, dz, ...]
         r = edge_attr[:, :3].norm(dim=1)
-        sigma_ij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*np.abs(data.diam[i] - data.diam[j]))
+        sigma_ij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*torch.abs(data.diam[i] - data.diam[j]))
         mask = r <= self.rc_rel * sigma_ij
 
         data.edge_index = edge_index[:, mask]
@@ -106,6 +106,8 @@ class PeriodicGlassDataset(Dataset):
     def __init__(self, configs, large_cutoff, duplicate=128):
         super().__init__(None, transform=None, pre_transform=None)
         self.dataset = []
+        count = 0
+        print(f'Building dataset with large_cutoff={large_cutoff}...')
         for c in configs:
             N = len(c['sigma'])
             atoms = ase.Atoms(numbers=np.ones(N, dtype=int), positions=c['pos'],
@@ -119,6 +121,8 @@ class PeriodicGlassDataset(Dataset):
                 cooling_rate = torch.tensor([np.log10(c['T'])]).float(),
             )
             self.dataset.append(ase_graph(data, large_cutoff))
+            print(f'[{count+1}/{len(configs)}] N={N}, T={c["T"]:.4f}, sigma=[{c["sigma"].min():.3f}, {c["sigma"].max():.3f}]')
+            count += 1
         self.dataset = [d.clone() for d in self.dataset for _ in range(duplicate)]
 
     def len(self):
@@ -174,7 +178,7 @@ class InitialEmbedding(nn.Module):
 
         i, j = data.edge_index
         r = data.edge_attr.norm(dim=-1)
-        sij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*np.abs(data.diam[i] - data.diam[j]))
+        sij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*torch.abs(data.diam[i] - data.diam[j]))
         data.h_edge = torch.cat([
             bessel(r,       start=0.0, end=self.rc_rel * self.sigma_max, num_basis=8),
             bessel(r / sij, start=0.0, end=self.rc_rel,                  num_basis=8),
@@ -238,33 +242,36 @@ def main():
     NUM_WORKERS = 0         # related to optimization for training, revert to 1 if you see any issues.
     BATCH_SIZE  = 4         # adjust so that each minibatch fits in the (GPU) memory.
     ACCUM = 4               # adjust gradient accumulation to fit in GPU memory (recommend 4).
-    LARGE_CUTOFF = 6        # bigger than RC_REL * sigma_max, to ensure all neighbors are included before downselection.
+    LARGE_CUTOFF = 2        # bigger than RC_REL * sigma_max, to ensure all neighbors are included before downselection.
     RC_REL      = 2.5       # relative cutoff for downselecting edges, adjustable as a hyperparameter.
     LEARN_RATE  = 2e-4      # adjustable as a hyperparameter.
     NUM_UPDATES = 30000     # need to see convergence in loss plot (more or less).
-    NUM_NEIGHBORS = 110     # average number of neighbors per particle within the cutoff, better to measure it from data. 
+    NUM_NEIGHBORS = 110     # average number of neighbors per particle within the cutoff, better to measure it from data.
+    NUM_COPIES = 36        # duplicate each configuration to increase dataset size, adjustable.
+    EPS_NONADD = 0.2        # non-additivity parameter for downselecting edges
     train_ratio = 0.9       # adjustable.
     sigma_max_value = 0.5   # rattling noise level, adjustable as a hyperparameter.
     path_save_loss_fig = './loss_figure.png'        
-    path_save_model = '../model/cond-0.3K-0.062K-v1.pt'  
+    path_save_model = '../model/cond_0.3K-0.062K_v1.pt'  
 
     # ==== Load data ====
     files_and_T = [
         (f'../../swap_runs/T{T}/rep{k}/final.xyz', T)
-        for T in [0.3, 0.25, 0.175, 0.15, 0.125, 0.1, 0.092, 0.083, 0.075, 0.073, 0.071, 0.068, 0.066, 0.064, 0.062]          # le tue temperature
+        for T in [0.3000, 0.2500, 0.1750, 0.1500, 0.1250, 0.1000, 0.0920, 0.0830, 0.0750, 0.0730, 0.0710, 0.0680, 0.0660, 0.0640, 0.0620]          # le tue temperature
         for k in range(22)
     ]
     # ====================
 
     # Prepare dataset
     configs = build_configs(files_and_T)
-    dataset = PeriodicGlassDataset(configs, large_cutoff=LARGE_CUTOFF)
+    dataset = PeriodicGlassDataset(configs, large_cutoff=LARGE_CUTOFF, duplicate=NUM_COPIES)
+    print(f'Dataset size: {len(dataset)} samples.')
 
     sigma_min = min(c['sigma'].min() for c in configs)
     sigma_max = max(c['sigma'].max() for c in configs)
 
     model = NequIP_CoolingRateEmbed(
-        init_embed     = InitialEmbedding(sigma_min=sigma_min, sigma_max=sigma_max, eps=0.1, rc_rel=RC_REL),
+        init_embed     = InitialEmbedding(sigma_min=sigma_min, sigma_max=sigma_max, eps=EPS_NONADD, rc_rel=RC_REL),
         irreps_node_x  = '8x0e',
         irreps_node_z  = '8x0e',
         irreps_hidden  = '64x0e + 32x1e',
@@ -277,7 +284,7 @@ def main():
     
     # Setup transformations
     rattle_particles = RattleParticles(sigma_max=sigma_max_value)
-    downselect_edges = RelativeDownselectEdges(rc_rel=RC_REL)
+    downselect_edges = RelativeDownselectEdges(rc_rel=RC_REL, eps=EPS_NONADD)
     
     
 

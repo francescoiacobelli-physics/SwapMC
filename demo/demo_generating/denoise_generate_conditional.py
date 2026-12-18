@@ -173,7 +173,7 @@ def main(cooling_rate, file_num = None):
         return _orig_jit_load(f, map_location=device, *args, **kwargs)
     torch.jit.load = _jit_load_patched
     try:
-        model = torch.load('../model/gen-a-sio2-cond-v1.pt',
+        model = torch.load('../model/cond_0.3K-0.062K_v1.pt',
                        map_location=device, weights_only=False)
     finally:
         torch.jit.load = _orig_jit_load   # ripristina l'originale

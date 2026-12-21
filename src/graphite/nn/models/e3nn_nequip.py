@@ -65,6 +65,7 @@ class GaussianBasisEmbedding(nn.Module):
         # Initialize sigmas with reasonable defaults
         if min_sigma is None:
             sigmas = torch.ones_like(means) * (float(means[1] - means[0])) # default to spacing between means, adjustable
+        print(f"Initializing sigmas with min_sigma={min_sigma}, num_basis={num_basis}")
         sigmas = torch.ones_like(means) * max(min_sigma, 1.0 / (num_basis - 1))
         if learn_sigmas:
             self.sigmas = nn.Parameter(sigmas)

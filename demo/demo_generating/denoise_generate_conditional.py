@@ -263,15 +263,15 @@ def main(temperature, file_num = None):
     print(f"\n✅ Total runtime: {elapsed_minutes:.2f} minutes ({elapsed_minutes/60:.2f} hours)")
 
 
-# if __name__ == "__main__":
-#    cooling_rates= [0.1, 1, 10, 100]
-#    count = 0
-#    for cooling_rate in cooling_rates:
-#        print(f"\n======== Starting denoising with cooling rate: {cooling_rate} K/ps ========")
-#        for n in range(6):
-#            print(f"\n==== Sample {n+count} for cooling rate {cooling_rate} K/ps ====")
-#            main(cooling_rate, n+count)
-#        count += 6
-
 if __name__ == "__main__":
-    main(temperature=0.1)
+    temperatures= [0.25, 0.1]
+    count = 0
+    for temperature in temperatures:
+        print(f"\n======== Starting denoising with temperature: {temperature} K ========")
+        for n in range(6):
+            print(f"\n==== Sample {n+count} for temperature {temperature} K ====")
+            main(temperature, n+count)
+        count += 6
+
+# if __name__ == "__main__":
+#    main(temperature=0.1)

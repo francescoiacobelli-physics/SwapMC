@@ -1,5 +1,6 @@
 import torch
 from torch import device, nn
+import math
 import numpy as np
 import matplotlib.pyplot as plt
 import ase.io
@@ -16,25 +17,7 @@ import warnings
 warnings.filterwarnings('ignore', category=UserWarning, message='TypedStorage is deprecated')
 
 # Global constants
-CUTOFF = 5.0 
-
-class InitialEmbedding(nn.Module):
-    def __init__(self, num_species, cutoff):
-        super().__init__()
-        self.embed_node_x = nn.Embedding(num_species, 8)
-        self.embed_node_z = nn.Embedding(num_species, 8)
-        self.embed_edge   = partial(bessel, start=0.0, end=cutoff, num_basis=16)
-    
-    def forward(self, data):
-        # Embed node
-        data.h_node_x = self.embed_node_x(data.x)
-        data.h_node_z = self.embed_node_z(data.x)
-
-        # Embed edge
-        data.h_edge = self.embed_edge(data.edge_attr.norm(dim=-1))
-        
-        return data
-
+CUTOFF = 2  # Cutoff distance for neighbor list in ASE units (angstroms). Same valor used in training.
 
 # Compute the ase_graph and move to GPU
 def ase_graph_gpu(data, cutoff):
@@ -64,30 +47,30 @@ def set_gpu(gpu_id):
 
 
 @torch.no_grad()
-def denoise_snapshot_with_noise_gpu(atoms, model, cooling_rate, scale=1.0, steps=8, max_sigma_for_denoising=0.1):
+def denoise_snapshot_with_noise_gpu(atoms, diameters, model, temperature, scale=1.0, steps=8, max_sigma_for_denoising=0.1):
     device = next(model.parameters()).device
     print(f"Running denoising on device: {device}")
-    print(f"Target cooling rate: {cooling_rate} K/ps")
+    print(f"Target temperature: {temperature} K")
     
     # Pre-compute sigma values for all steps
     sigmas = torch.linspace(max_sigma_for_denoising, 0.001, steps).to(device)
     
     # Initialize data on GPU in one go
-    x = torch.tensor(LabelEncoder().fit_transform(atoms.numbers), device=device).long()
+    diam = torch.tensor(diameters, device=device).float()
     pos = torch.tensor(atoms.positions, device=device).float() * scale
     cell = torch.tensor(atoms.cell, device=device).float() * scale
     
-    # Log transform the cooling rate
-    log_cooling_rate = torch.tensor([np.log10(cooling_rate)], device=device).float()
+    # Log transform the temperature
+    log_temperature = torch.tensor([np.log10(temperature)], device=device).float()
     
     data = Data(
-        x=x,
+        diam=diam,
         pos=pos,
         cell=cell,
         pbc=atoms.pbc,
         numbers=atoms.numbers,
-        cooling_rate=log_cooling_rate,
-        batch=torch.zeros(len(x), dtype=torch.long, device=device)
+        cooling_rate=log_temperature,
+        batch=torch.zeros(len(diam), dtype=torch.long, device=device)
     )
     data.num_graphs = 1
     
@@ -160,7 +143,7 @@ def denoise_snapshot_gpu(atoms, model, cooling_rate, scale=1.0, steps=8):
     
     return pos_traj
 
-def main(cooling_rate, file_num = None):
+def main(temperature, file_num = None):
     start_time = time.time() 
 
    # === Change here ===#
@@ -178,38 +161,36 @@ def main(cooling_rate, file_num = None):
     finally:
         torch.jit.load = _orig_jit_load   # ripristina l'originale
 
-    CUTOFF = 5
-    target_cooling_rate = cooling_rate
+    target_temperature = temperature
     model = model.to('cuda')
 
     if file_num == None:
-        TEST_FNAME = './inital_data/random_sio2_size_3000_demo.dat'
-        OUTPUT_FNAME = f'./demo_model_gen_data/prova{cooling_rate}k_0001.extxyz'
+        TEST_FNAME = f'./random_configs/config_000000.xyz'
+        OUTPUT_FNAME = f'./gen_data/prova_{temperature}k_000000.xyz'
     else:
-        if file_num < 10:
-            TEST_FNAME = f'./inital_data/random_sio2_000{file_num}.data'
-        else:
-            TEST_FNAME = f'./inital_data/random_sio2_00{file_num}.data'
-        if file_num < 10:
-            OUTPUT_FNAME = f'./demo_model_gen_data/denoised_random_sio2_{cooling_rate}k_000{file_num}.extxyz'
-        else:
-            OUTPUT_FNAME = f'./demo_model_gen_data/denoised_random_sio2_{cooling_rate}k_00{file_num}.extxyz'
+        TEST_FNAME = f'./random_configs/config_{file_num:06d}.xyz'
+        OUTPUT_FNAME = f'./gen_data/denoised_{temperature}k_{file_num:06d}.xyz'
+
     # ===================#
 
-    noisy_atoms = ase.io.read(TEST_FNAME, format='lammps-data')
+    noisy_atoms = ase.io.read(TEST_FNAME)
+    diameter = noisy_atoms.arrays["sigma"]
 
     pos_traj = denoise_snapshot_with_noise_gpu(
-        noisy_atoms, model,
-        cooling_rate=target_cooling_rate,
+        noisy_atoms, diameter, model,
+        temperature=target_temperature,
         scale=1.0, steps=2900, max_sigma_for_denoising=1.0
     )
+
+    # corretto fino a qui devo cambiare a in modo che do in input a denose_snapshot_gpu le giuste info (i diametri)
+
     a = ase.Atoms(
         symbols=noisy_atoms.get_chemical_symbols(),
         positions=pos_traj[-1],
         cell=noisy_atoms.cell,
         pbc=True
     )
-    pos_traj_2 = denoise_snapshot_gpu(a, model, cooling_rate=target_cooling_rate, scale=1.0, steps=100)
+    pos_traj_2 = denoise_snapshot_gpu(a, model, cooling_rate=target_temperature, scale=1.0, steps=100)
     pos_traj.extend(pos_traj_2)
     denoising_traj = [
         ase.Atoms(

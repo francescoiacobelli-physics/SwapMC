@@ -252,7 +252,7 @@ def main():
     train_ratio = 0.9       # adjustable.
     sigma_max_value = 0.5   # rattling noise level, adjustable as a hyperparameter.
     path_save_loss_fig = './loss_figure.png'        
-    path_save_model = '../model/cond_0.3K-0.062K_v2.pt'  
+    path_save_model = '../model/cond_0.3K-0.062K_v1.pt'  
 
     # ==== Load data ====
     files_and_T = [

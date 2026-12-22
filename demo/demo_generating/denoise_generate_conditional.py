@@ -19,6 +19,60 @@ warnings.filterwarnings('ignore', category=UserWarning, message='TypedStorage is
 # Global constants
 CUTOFF = 2  # Cutoff distance for neighbor list in ASE units (angstroms). Same valor used in training.
 
+class GaussianBasis(nn.Module):
+    """Soft one-hot: x [..] -> [.., n_basis]"""
+    def __init__(self, x_min: float, x_max: float, n_basis: int = 16):
+        super().__init__()
+        centers = torch.linspace(x_min, x_max, n_basis)
+        self.register_buffer("centers", centers)
+        self.width = float(centers[1] - centers[0])
+
+    def forward(self, x):
+        d = (x.unsqueeze(-1) - self.centers) / self.width
+        return torch.exp(-0.5 * d**2)
+
+
+class SigmaNodeEmbedding(nn.Module):
+    """
+    Sostituisce l'embedding one-hot della specie.
+    sigma: [N] -> feature scalari [N, out_dim], da trattare come irreps `out_dim x 0e`.
+    """
+    def __init__(self, sigma_min, sigma_max, n_basis=16, hidden=64, out_dim=64,
+                 use_log=True):
+        super().__init__()
+        self.use_log = use_log
+        lo, hi = (math.log(sigma_min), math.log(sigma_max)) if use_log \
+                 else (sigma_min, sigma_max)
+        self.basis = GaussianBasis(lo, hi, n_basis) 
+        self.mlp = nn.Sequential(
+            nn.Linear(n_basis, hidden), nn.SiLU(),
+            nn.Linear(hidden, out_dim),
+        )
+
+    def forward(self, sigma):
+        x = torch.log(sigma) if self.use_log else sigma
+        return self.mlp(self.basis(x))
+
+class InitialEmbedding(nn.Module):
+    def __init__(self, sigma_min, sigma_max, eps, rc_rel):
+        super().__init__()
+        self.rc_rel, self.sigma_max , self.eps = rc_rel, sigma_max, eps
+        self.embed_node_x = SigmaNodeEmbedding(sigma_min, sigma_max, n_basis=16, hidden=32, out_dim=8)
+        self.embed_node_z = SigmaNodeEmbedding(sigma_min, sigma_max, n_basis=16, hidden=32, out_dim=8)
+
+    def forward(self, data):
+        data.h_node_x = self.embed_node_x(data.diam)
+        data.h_node_z = self.embed_node_z(data.diam)
+
+        i, j = data.edge_index
+        r = data.edge_attr.norm(dim=-1)
+        sij = 0.5 * (data.diam[i] + data.diam[j]) * (1 - self.eps*torch.abs(data.diam[i] - data.diam[j]))
+        data.h_edge = torch.cat([
+            bessel(r,       start=0.0, end=self.rc_rel * self.sigma_max, num_basis=8),
+            bessel(r / sij, start=0.0, end=self.rc_rel,                  num_basis=8),
+        ], dim=-1)
+        return data
+
 # Compute the ase_graph and move to GPU
 def ase_graph_gpu(data, cutoff):
     """GPU-optimized graph creation with proper shape handling"""
@@ -98,25 +152,26 @@ def denoise_snapshot_with_noise_gpu(atoms, diameters, model, temperature, scale=
     return pos_traj
 
 @torch.no_grad()
-def denoise_snapshot_gpu(atoms, model, cooling_rate, scale=1.0, steps=8):
+def denoise_snapshot_gpu(atoms, diameters, model, temperature, scale=1.0, steps=8):
     # Get the device from the model
     device = next(model.parameters()).device
     print(f"Running denoising on device: {device}")
-    print(f"Target cooling rate: {cooling_rate} K/ps")
+    print(f"Target temperature: {temperature} K")
     
-    # Log transform the cooling rate
-    log_cooling_rate = torch.tensor([np.log10(cooling_rate)], device=device).float()
-    
+    # Log transform the temperature
+    log_temperature = torch.tensor([np.log10(temperature)], device=device).float()
+
+    diam = torch.tensor(diameters, device=device).float()
     # Convert to PyG format and move to GPU immediately
-    x = torch.tensor(LabelEncoder().fit_transform(atoms.numbers), device=device).long()
+    
     data = Data(
-        x=x,  # Avoid duplicate tensor creation
+        diam=diam,
         pos=torch.tensor(atoms.positions, device=device).float(),
         cell=torch.tensor(atoms.cell, device=device).float(),
         pbc=atoms.pbc,
         numbers=atoms.numbers,
-        cooling_rate=log_cooling_rate,
-        batch=torch.zeros(len(x), dtype=torch.long, device=device)
+        cooling_rate=log_temperature,
+        batch=torch.zeros(len(diam), dtype=torch.long, device=device)
     )
     data.num_graphs = 1
     
@@ -165,24 +220,22 @@ def main(temperature, file_num = None):
     model = model.to('cuda')
 
     if file_num == None:
-        TEST_FNAME = f'./random_configs/config_000000.xyz'
-        OUTPUT_FNAME = f'./gen_data/prova_{temperature}k_000000.xyz'
+        TEST_FNAME = f'./random_configs/config_000000.extxyz'
+        OUTPUT_FNAME = f'./gen_data/prova_{temperature}k_000000.extxyz'
     else:
-        TEST_FNAME = f'./random_configs/config_{file_num:06d}.xyz'
-        OUTPUT_FNAME = f'./gen_data/denoised_{temperature}k_{file_num:06d}.xyz'
+        TEST_FNAME = f'./random_configs/config_{file_num:06d}.extxyz'
+        OUTPUT_FNAME = f'./gen_data/denoised_{temperature}k_{file_num:06d}.extxyz'
 
     # ===================#
 
     noisy_atoms = ase.io.read(TEST_FNAME)
-    diameter = noisy_atoms.arrays["sigma"]
+    diameters = noisy_atoms.arrays["sigma"]
 
     pos_traj = denoise_snapshot_with_noise_gpu(
-        noisy_atoms, diameter, model,
+        noisy_atoms, diameters, model,
         temperature=target_temperature,
         scale=1.0, steps=2900, max_sigma_for_denoising=1.0
     )
-
-    # corretto fino a qui devo cambiare a in modo che do in input a denose_snapshot_gpu le giuste info (i diametri)
 
     a = ase.Atoms(
         symbols=noisy_atoms.get_chemical_symbols(),
@@ -190,7 +243,7 @@ def main(temperature, file_num = None):
         cell=noisy_atoms.cell,
         pbc=True
     )
-    pos_traj_2 = denoise_snapshot_gpu(a, model, cooling_rate=target_temperature, scale=1.0, steps=100)
+    pos_traj_2 = denoise_snapshot_gpu(a, diameters, model, temperature=target_temperature, scale=1.0, steps=100)
     pos_traj.extend(pos_traj_2)
     denoising_traj = [
         ase.Atoms(
@@ -221,4 +274,4 @@ def main(temperature, file_num = None):
 #        count += 6
 
 if __name__ == "__main__":
-    main(cooling_rate=100)
+    main(temperature=0.1)

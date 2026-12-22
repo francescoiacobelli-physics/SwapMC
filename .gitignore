@@ -1,0 +1,14 @@
+# Output delle simulazioni
+*.out
+*.png
+*.pt
+
+# Python
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Ambienti e file dell'editor
+.venv/
+.vscode/
+.ipynb_checkpoints/

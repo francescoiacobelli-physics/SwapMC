@@ -2,6 +2,7 @@
 *.out
 *.png
 *.pt
+*.extxyz
 
 # Python
 __pycache__/

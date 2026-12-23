@@ -264,7 +264,7 @@ def main(temperature, file_num = None):
 
 
 if __name__ == "__main__":
-    temperatures= [0.25, 0.1]
+    temperatures= [0.3000, 0.1750, 0.1250, 0.0920, 0.0750, 0.0710, 0.0660, 0.0620]
     count = 0
     for temperature in temperatures:
         print(f"\n======== Starting denoising with temperature: {temperature} K ========")
@@ -273,5 +273,5 @@ if __name__ == "__main__":
             main(temperature, n+count)
         count += 6
 
-# if __name__ == "__main__":
-#    main(temperature=0.1)
+""" if __name__ == "__main__":
+    main(temperature=0.1) """
